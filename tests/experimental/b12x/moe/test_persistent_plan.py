@@ -468,11 +468,13 @@ def test_persistent_tuning_constants_match_kernel_modules():
     )
 
 
-def test_is_supported_vs_supports_on_64sm_sm120(monkeypatch):
+def test_is_supported_vs_supports_on_64sm(monkeypatch):
     from b12x.moe.persistent import api as persistent_api
 
-    monkeypatch.setattr(persistent_api, "is_sm120_device", lambda dev=None: True)
-    monkeypatch.setattr(persistent_api, "device_sm_count", lambda dev=None: 64)
+    monkeypatch.setattr(
+        persistent_api, "default_is_supported", lambda dev=None, requires=(): True
+    )
+    monkeypatch.setattr(persistent_api, "get_active_sm_count", lambda dev=None: 64)
 
     # 64 SMs * 2 CTAs/SM = 128 CTAs: meets 120-CTA floor for (128, 3), not 160-CTA floor for (384, 6).
     assert persistent.is_supported(device="cpu") is True
@@ -899,8 +901,12 @@ def test_prepared_trellismx_ffn_out_rejects_p8_geometry_and_buffer_mismatches(
     with pytest.raises(ValueError, match="topk_weights_out must be contiguous float32"):
         _call(weights=torch.zeros((6, m_tokens), dtype=torch.float32).t())
 
-    with pytest.raises(ValueError, match="out must have shape"):
+    with pytest.raises(ValueError, match="out must be contiguous bfloat16"):
         _call(out=torch.zeros((m_tokens, 4096), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="out must be contiguous bfloat16"):
+        _call(out=torch.zeros((m_tokens, 5120), dtype=torch.float32))
+    with pytest.raises(ValueError, match="out must be contiguous bfloat16"):
+        _call(out=torch.zeros((5120, m_tokens), dtype=torch.bfloat16).t())
 
 
 @pytest.mark.parametrize("csf_inline", [False, True])

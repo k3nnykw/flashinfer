@@ -289,9 +289,15 @@ def prepared_trellismx_ffn_out(
             f"contiguous={topk_weights_out.is_contiguous()}"
         )
     expected_out_shape = (m_tokens, pre_state.query.hidden)
-    if tuple(out.shape) != expected_out_shape:
+    if (
+        out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+        or tuple(out.shape) != expected_out_shape
+    ):
         raise ValueError(
-            f"out must have shape {expected_out_shape}, got {tuple(out.shape)}"
+            f"out must be contiguous bfloat16 of shape {expected_out_shape}, "
+            f"got dtype={out.dtype}, shape={tuple(out.shape)}, "
+            f"contiguous={out.is_contiguous()}"
         )
     views = p8_rt.scratch_views(m_tokens, p8_scratch, config=p8_state.config)
     if not views["supports_prepacked_input"]:
