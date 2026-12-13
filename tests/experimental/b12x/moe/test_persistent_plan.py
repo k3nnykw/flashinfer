@@ -421,6 +421,76 @@ def test_persistent_tuning_constants_match_kernel_modules():
             "trellismx_pre_ffn", inter
         ) == trellismx_persistent_layer.default_trellismx_oa_for_intermediate(inter)
 
+    # min_grid_ctas matches each kernel constructor's grid_ctas floor.
+    assert (
+        _tuning.min_grid_ctas(
+            persistent.PersistentQuery(kind="w4a8_ffn", num_experts=384, top_k=6)
+        )
+        == 160
+    )
+    assert (
+        _tuning.min_grid_ctas(
+            persistent.PersistentQuery(kind="w4a8_ffn", num_experts=128, top_k=3)
+        )
+        == 120
+    )
+    assert (
+        _tuning.min_grid_ctas(
+            persistent.PersistentQuery(
+                kind="w4a8_layer", num_experts=384, top_k=6, intermediate=768, oa=3072
+            )
+        )
+        == 160
+    )
+    assert (
+        _tuning.min_grid_ctas(
+            persistent.PersistentQuery(
+                kind="trellismx_pre_ffn",
+                num_experts=384,
+                top_k=6,
+                intermediate=1152,
+                oa=4096,
+            )
+        )
+        == 160
+    )
+    assert (
+        _tuning.min_grid_ctas(
+            persistent.PersistentQuery(
+                kind="trellismx_post_ffn",
+                num_experts=384,
+                top_k=6,
+                intermediate=1152,
+                oa=4096,
+            )
+        )
+        == 0
+    )
+
+
+def test_is_supported_vs_supports_on_64sm_sm120(monkeypatch):
+    from b12x.moe.persistent import api as persistent_api
+
+    monkeypatch.setattr(persistent_api, "is_sm120_device", lambda dev=None: True)
+    monkeypatch.setattr(persistent_api, "device_sm_count", lambda dev=None: 64)
+
+    # 64 SMs * 2 CTAs/SM = 128 CTAs: meets 120-CTA floor for (128, 3), not 160-CTA floor for (384, 6).
+    assert persistent.is_supported(device="cpu") is True
+    assert (
+        persistent.supports(
+            persistent.PersistentQuery(kind="w4a8_ffn", num_experts=128, top_k=3),
+            device="cpu",
+        )
+        is True
+    )
+    assert (
+        persistent.supports(
+            persistent.PersistentQuery(kind="w4a8_ffn", num_experts=384, top_k=6),
+            device="cpu",
+        )
+        is False
+    )
+
 
 def test_resolve_workspace_checks_contiguity_and_alignment():
     from b12x.moe.persistent._preparation import _PersistentState
@@ -729,6 +799,108 @@ def test_custom_ops_reject_fuse_post_mhc_and_mismatched_pre_post_plans(monkeypat
                 1.0,
                 7.0,
             )
+
+
+def test_prepared_trellismx_ffn_out_rejects_p8_geometry_and_buffer_mismatches(
+    monkeypatch,
+):
+    from b12x.moe.persistent import _ops
+
+    q_pre = persistent.PersistentQuery(
+        kind="trellismx_pre_ffn",
+        mode="ffn_only",
+        num_experts=384,
+        top_k=6,
+        intermediate=1152,
+        oa=4096,
+        max_rows=8,
+    )
+    q_post = persistent.PersistentQuery(
+        kind="trellismx_post_ffn",
+        mode="ffn_only",
+        num_experts=384,
+        top_k=6,
+        intermediate=1152,
+        oa=4096,
+        max_rows=8,
+    )
+    states = {
+        1: types.SimpleNamespace(query=q_pre),
+        2: types.SimpleNamespace(query=q_post),
+    }
+    monkeypatch.setattr(_ops, "plan_from_handle", lambda h: h)
+    monkeypatch.setattr(_ops, "require_prepared", lambda h, comp, dev: states[h])
+
+    m_tokens = 4
+    y_norm = torch.zeros((m_tokens, 5120), dtype=torch.bfloat16)
+    dummy = torch.zeros((m_tokens, 4), dtype=torch.bfloat16)
+    ws = torch.zeros(256, dtype=torch.uint8)
+    valid_ids = torch.zeros((m_tokens, 6), dtype=torch.int32)
+    valid_weights = torch.zeros((m_tokens, 6), dtype=torch.float32)
+    valid_out = torch.zeros((m_tokens, 5120), dtype=torch.bfloat16)
+
+    def _call(
+        *,
+        y=y_norm,
+        ids=valid_ids,
+        weights=valid_weights,
+        out=valid_out,
+        p8_rt=None,
+    ):
+        rt = p8_rt or types.SimpleNamespace(experts=384, topk=6, hidden=5120)
+        monkeypatch.setattr(
+            _ops,
+            "_resolve_p8_state",
+            lambda h, dev, m: (types.SimpleNamespace(config=None), rt),
+        )
+        _ops.prepared_trellismx_ffn_out(
+            y,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            ws,
+            ws,
+            ids,
+            weights,
+            dummy,
+            out,
+            1,
+            99,
+            2,
+            1.0,
+            7.0,
+        )
+
+    with pytest.raises(ValueError, match="y_norm must have shape"):
+        _call(y=torch.zeros((m_tokens, 4096), dtype=torch.bfloat16))
+
+    for bad_rt in [
+        types.SimpleNamespace(experts=128, topk=6, hidden=5120),
+        types.SimpleNamespace(experts=384, topk=8, hidden=5120),
+        types.SimpleNamespace(experts=384, topk=6, hidden=4096),
+    ]:
+        with pytest.raises(ValueError, match="p8_plan_handle geometry"):
+            _call(p8_rt=bad_rt)
+
+    with pytest.raises(ValueError, match="topk_ids_out must be contiguous int32"):
+        _call(ids=torch.zeros((m_tokens, 8), dtype=torch.int32))
+    with pytest.raises(ValueError, match="topk_ids_out must be contiguous int32"):
+        _call(ids=torch.zeros((m_tokens, 6), dtype=torch.int64))
+    with pytest.raises(ValueError, match="topk_ids_out must be contiguous int32"):
+        _call(ids=torch.zeros((6, m_tokens), dtype=torch.int32).t())
+
+    with pytest.raises(ValueError, match="topk_weights_out must be contiguous float32"):
+        _call(weights=torch.zeros((m_tokens, 8), dtype=torch.float32))
+    with pytest.raises(ValueError, match="topk_weights_out must be contiguous float32"):
+        _call(weights=torch.zeros((m_tokens, 6), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="topk_weights_out must be contiguous float32"):
+        _call(weights=torch.zeros((6, m_tokens), dtype=torch.float32).t())
+
+    with pytest.raises(ValueError, match="out must have shape"):
+        _call(out=torch.zeros((m_tokens, 4096), dtype=torch.bfloat16))
 
 
 @pytest.mark.parametrize("csf_inline", [False, True])

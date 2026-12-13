@@ -494,9 +494,7 @@ def make_plan(
             load_programs(programs)
             compiled = programs["kernel"]
             if normalized.world_size > 1:
-                resolved = getattr(compiled, "_resolved", compiled)
-                if resolved is not None:
-                    materialize_default_executor(resolved)
+                materialize_default_executor(compiled)
         return _PersistentState(
             query=normalized,
             config=selection.config,

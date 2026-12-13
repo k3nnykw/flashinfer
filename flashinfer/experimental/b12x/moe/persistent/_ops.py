@@ -249,8 +249,50 @@ def prepared_trellismx_ffn_out(
             + ", ".join(mismatches)
         )
 
+    if y_norm.ndim != 2 or int(y_norm.shape[1]) != pre_state.query.hidden:
+        raise ValueError(
+            f"y_norm must have shape (m_tokens, {pre_state.query.hidden}), "
+            f"got {tuple(y_norm.shape)}"
+        )
     m_tokens = int(y_norm.shape[0])
     p8_state, p8_rt = _resolve_p8_state(p8_plan_handle, y_norm.device, m_tokens)
+    if (
+        int(p8_rt.experts) != pre_state.query.num_experts
+        or int(p8_rt.topk) != pre_state.query.top_k
+        or int(p8_rt.hidden) != pre_state.query.hidden
+    ):
+        raise ValueError(
+            f"p8_plan_handle geometry (experts={int(p8_rt.experts)}, "
+            f"topk={int(p8_rt.topk)}, hidden={int(p8_rt.hidden)}) conflicts with "
+            f"prepared trellismx persistent plan (num_experts={pre_state.query.num_experts}, "
+            f"top_k={pre_state.query.top_k}, hidden={pre_state.query.hidden})"
+        )
+    expected_routing_shape = (m_tokens, pre_state.query.top_k)
+    if (
+        topk_ids_out.dtype != torch.int32
+        or not topk_ids_out.is_contiguous()
+        or tuple(topk_ids_out.shape) != expected_routing_shape
+    ):
+        raise ValueError(
+            f"topk_ids_out must be contiguous int32 of shape {expected_routing_shape}, "
+            f"got dtype={topk_ids_out.dtype}, shape={tuple(topk_ids_out.shape)}, "
+            f"contiguous={topk_ids_out.is_contiguous()}"
+        )
+    if (
+        topk_weights_out.dtype != torch.float32
+        or not topk_weights_out.is_contiguous()
+        or tuple(topk_weights_out.shape) != expected_routing_shape
+    ):
+        raise ValueError(
+            f"topk_weights_out must be contiguous float32 of shape {expected_routing_shape}, "
+            f"got dtype={topk_weights_out.dtype}, shape={tuple(topk_weights_out.shape)}, "
+            f"contiguous={topk_weights_out.is_contiguous()}"
+        )
+    expected_out_shape = (m_tokens, pre_state.query.hidden)
+    if tuple(out.shape) != expected_out_shape:
+        raise ValueError(
+            f"out must have shape {expected_out_shape}, got {tuple(out.shape)}"
+        )
     views = p8_rt.scratch_views(m_tokens, p8_scratch, config=p8_state.config)
     if not views["supports_prepacked_input"]:
         raise RuntimeError(
