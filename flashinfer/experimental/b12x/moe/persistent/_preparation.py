@@ -28,6 +28,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
 from b12x._lib.utils.device import get_active_sm_count
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from b12x.preparation.types import require_prepared
 
 from .._shared.kernels.persistent_layer._layout import materialize_default_executor
 from .._shared.kernels.persistent_layer._push_v2 import push_v2_inbox_nbytes
@@ -52,6 +53,7 @@ from ._tuning import (
     TUNING,
     PersistentConfig,
     PersistentQuery,
+    min_grid_ctas,
     normalize_query,
     validate_config,
 )
@@ -109,6 +111,13 @@ def compile_persistent(
     config = PersistentConfig.from_config(FrozenMapping(config_payload))
     validate_config(query, config)
     sms = int(sm_count)
+    required = min_grid_ctas(query)
+    if sms <= 0 or sms * config.ctas_per_sm < required:
+        raise ValueError(
+            f"grid_ctas={sms * config.ctas_per_sm} (sm_count={sms} * "
+            f"ctas_per_sm={config.ctas_per_sm}) must be >= {required} "
+            f"for kind={query.kind!r}, num_experts={query.num_experts}"
+        )
     dev_idx = int(ordinal)
 
     with torch.cuda.device(dev_idx):
@@ -209,7 +218,6 @@ class _PersistentState:
     device: torch.device
     compiled: Any
     workspace_nbytes: int
-    inbox_nbytes: int
 
     @property
     def __b12x_dependencies__(self) -> tuple[Any, ...]:
@@ -230,6 +238,13 @@ class _PersistentState:
             if workspace.device != self.device:
                 raise ValueError(
                     f"workspace device {workspace.device} does not match prepared device {self.device}"
+                )
+            if not workspace.is_contiguous():
+                raise ValueError("workspace tensor must be contiguous")
+            if workspace.data_ptr() % 128 != 0:
+                raise ValueError(
+                    f"workspace tensor must be 128-byte aligned, got "
+                    f"data_ptr={workspace.data_ptr()} (offset {workspace.data_ptr() % 128})"
                 )
             if workspace.numel() * workspace.element_size() < self.workspace_nbytes:
                 raise ValueError(
@@ -338,39 +353,74 @@ class _PersistentState:
 
 
 def describe_p8_persistent_contract(
-    experts: object,
+    experts: object | None,
     tokens: int,
     *,
     config=None,
+    p8_plan: Plan | None = None,
 ) -> dict[str, object] | None:
-    """Inspect a TrellisMX P8 expert bundle's persistent-layer contract without compiling.
+    """Inspect a TrellisMX P8 persistent-layer contract without compiling.
 
-    Returns ``None`` if ``experts`` has no active ``P8NativeTPMoE`` attachment.
+    Returns a dict with ``supports_prepacked_input``, ``p8_input_mode``,
+    ``fp16_route_output``, and ``rp2_stride``, or ``None`` if no active P8
+    attachment is present.
+
+    When ``p8_plan`` is provided (a prepared single- or multi-bucket ``moe.decode``
+    P8 plan), resolves the exact ``P8LaunchConfig`` selected for ``tokens`` so
+    persistent Pre/Post plans match autotuned P8 arms. When ``p8_plan`` is
+    omitted, evaluates ``config`` (or the untuned serving spec if ``None``).
     """
     from b12x.moe._shared.p8.plan import (
+        arm_capabilities,
         arm_key,
+        launch_spec,
         select_arm,
         use_fp16_route_output,
     )
     from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
 
-    entry = trellismx_p8_attachment(experts)
-    if entry is None:
-        return None
-    runtime = getattr(entry, "runtime", None)
-    if runtime is None:
-        return None
     m = int(tokens)
-    spec = runtime.launch_spec(config)
+    if p8_plan is not None:
+        if config is not None:
+            raise ValueError("pass at most one of config and p8_plan")
+        state = require_prepared(p8_plan, "moe.decode")
+        if hasattr(state, "for_tokens"):
+            state = state.for_tokens(m)
+        max_tokens = getattr(state, "max_tokens", None)
+        if max_tokens is not None and not 0 < m <= int(max_tokens):
+            raise ValueError(
+                f"tokens={m} outside prepared P8 plan capacity 1..{int(max_tokens)}"
+            )
+        entry = getattr(state, "attachment", None)
+        if entry is None:
+            return None
+        if experts is not None:
+            state_experts = getattr(state, "experts", None)
+            if (
+                state_experts is not None
+                and experts is not state_experts
+                and experts is not getattr(state_experts, "_impl", None)
+            ):
+                raise ValueError("experts does not match prepared p8_plan")
+        resolved_config = getattr(state, "config", None)
+    else:
+        if experts is None:
+            return None
+        entry = trellismx_p8_attachment(experts)
+        if entry is None:
+            return None
+        resolved_config = config
+
+    spec = launch_spec(entry.program_spec(), resolved_config)
     materialized, small_m = select_arm(spec, m)
     tile_m = arm_key(spec, materialized, small_m, expected_m=m)[2]
-    is_rp2, is_m16_1plane, is_m64_prefill = runtime._arm_capabilities(
-        small_m=small_m, materialized=materialized, tile_m=tile_m
+    is_rp2, is_m16_1plane, is_m64_prefill = arm_capabilities(
+        spec, small_m=small_m, materialized=materialized, tile_m=tile_m
     )
     fp16_route_output = bool(use_fp16_route_output(spec, materialized, small_m, tile_m))
     supports_prepacked = bool(
-        runtime.full_coupled
-        and runtime.deterministic_output
+        spec.full_coupled
+        and spec.deterministic_output
         and (is_rp2 or is_m16_1plane or is_m64_prefill)
     )
     return {
@@ -398,7 +448,6 @@ def make_plan(
 
     encoded_query = FrozenMapping(TUNING.encode_query(normalized))
     ws_nbytes = workspace_nbytes_for_query(normalized)
-    inbox_nbytes = inbox_nbytes_for_query(normalized)
 
     def compile_jobs(config: PersistentConfig, detected_device):
         sm_count = _resolve_device_sm_count(detected_device)
@@ -441,10 +490,13 @@ def make_plan(
             sm_count,
             ordinal,
         )
-        load_programs(programs)
-        compiled = programs["kernel"]
-        if normalized.world_size > 1:
-            materialize_default_executor(compiled)
+        with torch.cuda.device(ordinal):
+            load_programs(programs)
+            compiled = programs["kernel"]
+            if normalized.world_size > 1:
+                resolved = getattr(compiled, "_resolved", compiled)
+                if resolved is not None:
+                    materialize_default_executor(resolved)
         return _PersistentState(
             query=normalized,
             config=selection.config,
@@ -452,7 +504,6 @@ def make_plan(
             device=torch.device("cuda", ordinal),
             compiled=compiled,
             workspace_nbytes=ws_nbytes,
-            inbox_nbytes=inbox_nbytes,
         )
 
     resolved_device = (

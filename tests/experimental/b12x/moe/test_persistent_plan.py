@@ -51,16 +51,25 @@ def _fake_device(ordinal: int, sm_count: int = 188):
     )
 
 
-def _require_sm120() -> torch.device:
+def _require_sm120(query: persistent.PersistentQuery | None = None) -> torch.device:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
-    cap = torch.cuda.get_device_capability(dev)
-    if cap not in ((12, 0), (12, 1)):
-        pytest.skip(f"requires SM120/SM121, got {cap}")
-    sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
-    if sm_count < 160:
-        pytest.skip(f"requires >= 160 SMs for E=384 persistent layout, got {sm_count}")
+    if not persistent.is_supported(dev):
+        pytest.skip(f"requires SM120/SM121 persistent MoE support on {dev}")
+    probe = (
+        persistent.PersistentQuery(
+            kind="w4a8_ffn",
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            max_rows=8,
+        )
+        if query is None
+        else query
+    )
+    if not persistent.supports(probe, device=dev):
+        pytest.skip(f"persistent query unsupported on {dev}: {probe}")
     return dev
 
 
@@ -219,6 +228,507 @@ def test_unprepared_persistent_plan_raises_when_frozen():
     with kernel_resolution_guard("test_unprepared"):
         with pytest.raises((KernelResolutionFrozenError, RuntimeError)):
             persistent.bind(p, workspace=torch.zeros(16, dtype=torch.uint8))
+
+
+def test_persistent_sm_and_cta_min_grid_gating():
+    from b12x.moe.persistent import _tuning
+
+    rtx5080 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 0),
+        sm_count=84,
+        product_name="rtx 5080",
+    )
+    gb10 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 1),
+        sm_count=48,
+        product_name="gb10",
+    )
+    rtx6000 = _fake_device(0, sm_count=188).identity
+    h100 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(9, 0),
+        sm_count=132,
+        product_name="h100",
+    )
+
+    q_w4a8_384 = persistent.PersistentQuery(
+        kind="w4a8_ffn", num_experts=384, top_k=6, intermediate=576, max_rows=8
+    )
+    q_w4a8_128 = persistent.PersistentQuery(
+        kind="w4a8_ffn", num_experts=128, top_k=3, intermediate=576, max_rows=8
+    )
+    q_pre_384 = persistent.PersistentQuery(
+        kind="trellismx_pre_ffn",
+        num_experts=384,
+        top_k=6,
+        intermediate=1152,
+        max_rows=8,
+        mode="full_tail",
+    )
+    q_post_384 = persistent.PersistentQuery(
+        kind="trellismx_post_ffn",
+        num_experts=384,
+        top_k=6,
+        intermediate=1152,
+        max_rows=8,
+    )
+
+    # 84-SM RTX 5080: ctas_per_sm=2 yields 168 >= 160 (valid), ctas_per_sm=1 yields 84 < 160 (filtered & rejected).
+    assert persistent.supports(q_w4a8_384, device=rtx5080)
+    assert _tuning._tuning_parameters(q_w4a8_384, rtx5080)["ctas_per_sm"] == (2,)
+    assert _tuning._tuning_parameters(q_w4a8_384, rtx6000)["ctas_per_sm"] == (1, 2)
+    with pytest.raises(ValueError, match="grid_ctas=84"):
+        _tuning.validate_config(
+            q_w4a8_384,
+            persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=1),
+            rtx5080,
+        )
+    _tuning.validate_config(
+        q_w4a8_384,
+        persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=2),
+        rtx5080,
+    )
+
+    # 48-SM GB10 (SM121): 48*2 = 96 < 120/160 -> rejected for w4a8_ffn, w4a8_layer, trellismx_pre_ffn.
+    assert not persistent.supports(q_w4a8_384, device=gb10)
+    assert not persistent.supports(q_w4a8_128, device=gb10)
+    assert not persistent.supports(q_pre_384, device=gb10)
+    with pytest.raises(ValueError, match="cannot satisfy minimum grid"):
+        _tuning.validate_query(q_w4a8_384, gb10)
+    with pytest.raises(ValueError, match="grid_ctas=96"):
+        _tuning.validate_config(
+            q_pre_384,
+            persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=2),
+            gb10,
+        )
+    # trellismx_post_ffn has no min_grid floor.
+    assert persistent.supports(q_post_384, device=gb10)
+    # Non-SM120/SM121 devices are rejected.
+    assert not persistent.supports(q_w4a8_384, device=h100)
+
+
+def test_persistent_unused_query_fields_validated_and_canonicalized():
+    from b12x.moe.persistent import _tuning
+
+    # w4a8_ffn validates oa against supported values and canonicalizes oa & two_shot_w0_min.
+    assert not persistent.supports(
+        persistent.PersistentQuery(
+            kind="w4a8_ffn",
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            max_rows=8,
+            oa=999,
+        )
+    )
+    q_ffn_a = persistent.PersistentQuery(
+        kind="w4a8_ffn",
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=8,
+        oa=2048,
+        two_shot_w0_min=4,
+    )
+    q_ffn_b = persistent.PersistentQuery(
+        kind="w4a8_ffn",
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=8,
+        oa=4096,
+        two_shot_w0_min=64,
+    )
+    assert _tuning.TUNING.encode_query(q_ffn_a) == _tuning.TUNING.encode_query(q_ffn_b)
+
+    # trellismx_post_ffn validates score_func and canonicalizes score_func & two_shot_*.
+    assert not persistent.supports(
+        persistent.PersistentQuery(
+            kind="trellismx_post_ffn",
+            num_experts=384,
+            top_k=6,
+            intermediate=1152,
+            max_rows=8,
+            score_func="bogus",
+        )
+    )
+    q_post_a = persistent.PersistentQuery(
+        kind="trellismx_post_ffn",
+        num_experts=384,
+        top_k=6,
+        intermediate=1152,
+        max_rows=8,
+        score_func="sigmoid",
+        two_shot_w0_min=8,
+        two_shot_w1_min=32,
+    )
+    q_post_b = persistent.PersistentQuery(
+        kind="trellismx_post_ffn",
+        num_experts=384,
+        top_k=6,
+        intermediate=1152,
+        max_rows=8,
+        score_func="sqrtsoftplus",
+    )
+    assert _tuning.TUNING.encode_query(q_post_a) == _tuning.TUNING.encode_query(
+        q_post_b
+    )
+
+    # trellismx_pre_ffn canonicalizes unused two_shot_w1_min.
+    q_pre_a = persistent.PersistentQuery(
+        kind="trellismx_pre_ffn",
+        num_experts=384,
+        top_k=6,
+        intermediate=1152,
+        max_rows=8,
+        two_shot_w1_min=16,
+    )
+    q_pre_b = persistent.PersistentQuery(
+        kind="trellismx_pre_ffn",
+        num_experts=384,
+        top_k=6,
+        intermediate=1152,
+        max_rows=8,
+    )
+    assert _tuning.TUNING.encode_query(q_pre_a) == _tuning.TUNING.encode_query(q_pre_b)
+
+
+def test_persistent_tuning_constants_match_kernel_modules():
+    from b12x.moe._shared.kernels.persistent_layer import _layout, _push_v2
+    from b12x.moe._shared.kernels import trellismx_persistent_layer
+    from b12x.moe.persistent import _tuning
+
+    assert _tuning._LAYER_HIDDEN == _layout.LAYER_HIDDEN
+    assert _tuning._SUPPORTED_MAX_ROWS == _layout.LAYER_SUPPORTED_MAX_ROWS
+    assert _tuning._SUPPORTED_MODES == _layout.LAYER_SUPPORTED_MODES
+    assert _tuning._SUPPORTED_WORLD_SIZES == _push_v2.PUSH_V2_SUPPORTED_WORLD_SIZES
+    assert _tuning._W4A8_SUPPORTED_INTERS == _layout.LAYER_SUPPORTED_INTERS
+    assert (
+        _tuning._TRELLISMX_SUPPORTED_INTERS
+        == trellismx_persistent_layer.TRELLISMX_SUPPORTED_INTERS
+    )
+    assert _tuning._SUPPORTED_OA == _layout.LAYER_SUPPORTED_OA
+    assert _tuning._DEFAULT_TWO_SHOT_W0_MIN == _push_v2.PUSH_V2_TWO_SHOT_W0_MIN_M
+    assert _tuning._DEFAULT_TWO_SHOT_W1_MIN == _push_v2.PUSH_V2_TWO_SHOT_W1_MIN_M
+    for inter in _layout.LAYER_SUPPORTED_INTERS:
+        assert _tuning._default_oa(
+            "w4a8_layer", inter
+        ) == _layout.default_oa_for_intermediate(inter)
+    for inter in trellismx_persistent_layer.TRELLISMX_SUPPORTED_INTERS:
+        assert _tuning._default_oa(
+            "trellismx_pre_ffn", inter
+        ) == trellismx_persistent_layer.default_trellismx_oa_for_intermediate(inter)
+
+
+def test_resolve_workspace_checks_contiguity_and_alignment():
+    from b12x.moe.persistent._preparation import _PersistentState
+
+    q = persistent.PersistentQuery(
+        kind="w4a8_ffn", num_experts=384, top_k=6, intermediate=576, max_rows=8
+    )
+    state = _PersistentState(
+        query=q,
+        config=persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=2),
+        sm_count=188,
+        device=torch.device("cpu"),
+        compiled=object(),
+        workspace_nbytes=256,
+    )
+    buf = torch.zeros(1024, dtype=torch.uint8)
+    align_off = (-buf.data_ptr()) % 128
+    aligned = buf[align_off : align_off + 256]
+    assert state._resolve_workspace(aligned) is aligned
+
+    unaligned = buf[align_off + 1 : align_off + 257]
+    with pytest.raises(ValueError, match="128-byte aligned"):
+        state._resolve_workspace(unaligned)
+
+    non_contig = buf[align_off : align_off + 512 : 2]
+    with pytest.raises(ValueError, match="contiguous"):
+        state._resolve_workspace(non_contig)
+
+
+def test_resolve_p8_state_unwraps_composite_capacity_state_and_validates_tokens(
+    monkeypatch,
+):
+    from types import MappingProxyType
+    from b12x.moe.fused_moe.trellismx_p8 import _TrellisMxP8CapacityState
+    from b12x.moe.persistent import _ops
+
+    checked: list[int] = []
+    runtime = object()
+    attachment = types.SimpleNamespace(
+        runtime=runtime,
+        check_runtime=lambda: checked.append(1),
+    )
+    state_8 = types.SimpleNamespace(max_tokens=8, attachment=attachment, config="cfg8")
+    state_32 = types.SimpleNamespace(
+        max_tokens=32, attachment=attachment, config="cfg32"
+    )
+    composite = _TrellisMxP8CapacityState(MappingProxyType({8: state_8, 32: state_32}))
+
+    monkeypatch.setattr(_ops, "plan_from_handle", lambda handle: "fake_plan")
+    monkeypatch.setattr(_ops, "require_prepared", lambda plan, comp, dev: composite)
+
+    st, rt = _ops._resolve_p8_state(1, torch.device("cpu"), 8)
+    assert st is state_8 and rt is runtime
+    st2, rt2 = _ops._resolve_p8_state(1, torch.device("cpu"), 24)
+    assert st2 is state_32 and rt2 is runtime
+    assert len(checked) == 2
+
+    with pytest.raises(ValueError, match="exceeds prepared MoE capacity"):
+        _ops._resolve_p8_state(1, torch.device("cpu"), 33)
+
+    # Single-bucket state also rejects m_tokens > max_tokens and m_tokens <= 0.
+    monkeypatch.setattr(_ops, "require_prepared", lambda plan, comp, dev: state_8)
+    with pytest.raises(ValueError, match="outside prepared P8 capacity"):
+        _ops._resolve_p8_state(1, torch.device("cpu"), 9)
+    with pytest.raises(ValueError, match="outside prepared P8 capacity"):
+        _ops._resolve_p8_state(1, torch.device("cpu"), 0)
+
+
+def test_describe_p8_persistent_contract_accepts_prepared_p8_plan(monkeypatch):
+    from types import MappingProxyType
+    from b12x.moe._shared.p8.launch import P8LaunchConfig
+    from b12x.moe._shared.p8.options import P8RuntimeOptions
+    from b12x.moe._shared.p8.plan import P8ProgramSpec
+    from b12x.moe.fused_moe.trellismx_p8 import _TrellisMxP8CapacityState
+    from b12x.moe.persistent import _preparation
+
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        rp2_direct_max_tokens=16,
+    )
+    spec = P8ProgramSpec.from_options(
+        opts,
+        rate_set=("k2", "k3", "k4"),
+        alphabet="e4m3",
+        experts=384,
+        hidden=5120,
+        intermediate=1152,
+        topk=6,
+        swiglu_limit=7.0,
+        full_coupled=True,
+    )
+    attachment = types.SimpleNamespace(program_spec=lambda: spec)
+    cfg_rp2 = P8LaunchConfig.serving()
+    cfg_m32 = P8LaunchConfig(direct_tile_m=32, rp2_stride=cfg_rp2.rp2_stride)
+    state_4 = types.SimpleNamespace(
+        max_tokens=4, attachment=attachment, config=cfg_m32, experts=None
+    )
+    state_24 = types.SimpleNamespace(
+        max_tokens=24, attachment=attachment, config=cfg_rp2, experts=None
+    )
+    composite = _TrellisMxP8CapacityState(MappingProxyType({4: state_4, 24: state_24}))
+
+    monkeypatch.setattr(_preparation, "require_prepared", lambda plan, comp: composite)
+
+    c_m4 = persistent.describe_p8_persistent_contract(None, 4, p8_plan="fake_plan")
+    assert c_m4 is not None
+    # direct_tile_m=32 disables RP2 prepack at small_m=True.
+    assert c_m4["p8_input_mode"] == "1plane"
+    assert c_m4["supports_prepacked_input"] is False
+    assert c_m4["rp2_stride"] == 0
+
+    c_m24 = persistent.describe_p8_persistent_contract(None, 24, p8_plan="fake_plan")
+    assert c_m24 is not None
+    assert c_m24["p8_input_mode"] == "1plane"
+    assert c_m24["supports_prepacked_input"] is True
+    assert c_m24["fp16_route_output"] is True
+
+
+def test_materialize_default_executor_unwraps_resolved_deferred_kernel(monkeypatch):
+    from contextlib import contextmanager
+    from b12x._lib.compile_plan import DeferredCuTeKernel, ProgramKey
+    from b12x.moe._shared.kernels.persistent_layer._layout import (
+        materialize_default_executor,
+    )
+    from b12x.moe.persistent import _preparation
+
+    class _FakeExecutable:
+        def __init__(self):
+            self._default_executor = None
+            self.to_calls = 0
+
+        def to(self, target):
+            self.to_calls += 1
+            return ("executor", target)
+
+    fake_exec = _FakeExecutable()
+    fake_resolved = types.SimpleNamespace(
+        _executable=fake_exec,
+        to=fake_exec.to,
+    )
+    deferred = DeferredCuTeKernel(
+        ProgramKey(
+            dialect="cutedsl",
+            key="fake_key_world2",
+            name="fake_persistent",
+        ),
+        memory_key=("fake",),
+    )
+    deferred._resolved = fake_resolved
+    deferred._b12x_persistent_compile_meta = {"kind": "w4a8_ffn"}
+
+    materialize_default_executor(deferred)
+    assert fake_exec.to_calls == 1
+    assert fake_exec._default_executor == ("executor", None)
+
+    # Also verify make_plan._materialize runs inside torch.cuda.device(ordinal)
+    # and keeps the DeferredCuTeKernel wrapper (with metadata) on _PersistentState.compiled.
+    device_entered: list[int] = []
+
+    @contextmanager
+    def _fake_cuda_device(idx: int):
+        device_entered.append(idx)
+        yield
+
+    q = persistent.PersistentQuery(
+        kind="w4a8_ffn",
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=8,
+        world_size=2,
+    )
+    p = persistent.plan(q)
+    fake_exec._default_executor = None
+    fake_exec.to_calls = 0
+    monkeypatch.setattr(
+        _preparation, "compile_persistent", lambda *a, **kw: {"kernel": deferred}
+    )
+    monkeypatch.setattr(_preparation, "load_programs", lambda progs: progs)
+    monkeypatch.setattr(_preparation.torch.cuda, "device", _fake_cuda_device)
+
+    selection = types.SimpleNamespace(
+        config=persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=2)
+    )
+    state = p._materialize(selection, _fake_device(2, sm_count=188))
+    assert device_entered == [2]
+    assert fake_exec.to_calls == 1
+    assert state.compiled is deferred
+
+
+def test_custom_ops_reject_fuse_post_mhc_and_mismatched_pre_post_plans(monkeypatch):
+    from b12x.moe.persistent import _ops
+
+    dummy = torch.zeros((4, 5120), dtype=torch.bfloat16)
+    ws = torch.zeros(256, dtype=torch.uint8)
+
+    # prepared_w4a8_ffn_out rejects fuse_post_mhc=True.
+    q_mhc = persistent.PersistentQuery(
+        kind="w4a8_ffn",
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=8,
+        fuse_post_mhc=True,
+    )
+    monkeypatch.setattr(_ops, "plan_from_handle", lambda h: h)
+    monkeypatch.setattr(
+        _ops,
+        "require_prepared",
+        lambda plan, comp, dev: types.SimpleNamespace(query=q_mhc),
+    )
+    with pytest.raises(ValueError, match="fuse_post_mhc=True"):
+        _ops.prepared_w4a8_ffn_out(
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            ws,
+            dummy,
+            1,
+            1.0,
+            7.0,
+        )
+
+    # prepared_trellismx_ffn_out rejects post_state mode='full_tail', fuse_post_mhc=True, and mismatched queries.
+    q_pre = persistent.PersistentQuery(
+        kind="trellismx_pre_ffn",
+        mode="ffn_only",
+        num_experts=384,
+        top_k=6,
+        intermediate=1152,
+        oa=4096,
+        max_rows=8,
+    )
+    bad_posts = [
+        (
+            persistent.PersistentQuery(
+                kind="trellismx_post_ffn",
+                mode="full_tail",
+                num_experts=384,
+                top_k=6,
+                intermediate=1152,
+                oa=4096,
+                max_rows=8,
+            ),
+            "mode='ffn_only'",
+        ),
+        (
+            persistent.PersistentQuery(
+                kind="trellismx_post_ffn",
+                mode="ffn_only",
+                num_experts=384,
+                top_k=6,
+                intermediate=1152,
+                oa=4096,
+                max_rows=8,
+                fuse_post_mhc=True,
+            ),
+            "fuse_post_mhc=True",
+        ),
+        (
+            persistent.PersistentQuery(
+                kind="trellismx_post_ffn",
+                mode="ffn_only",
+                num_experts=384,
+                top_k=6,
+                intermediate=768,
+                oa=3072,
+                max_rows=8,
+            ),
+            "incompatible persistent queries",
+        ),
+    ]
+    for bad_post, match in bad_posts:
+        states = {
+            1: types.SimpleNamespace(query=q_pre),
+            2: types.SimpleNamespace(query=bad_post),
+        }
+        monkeypatch.setattr(_ops, "require_prepared", lambda h, comp, dev: states[h])
+        with pytest.raises(ValueError, match=match):
+            _ops.prepared_trellismx_ffn_out(
+                dummy,
+                dummy,
+                dummy,
+                dummy,
+                dummy,
+                dummy,
+                dummy,
+                ws,
+                ws,
+                dummy,
+                dummy,
+                dummy,
+                dummy,
+                1,
+                99,
+                2,
+                1.0,
+                7.0,
+            )
 
 
 @pytest.mark.parametrize("csf_inline", [False, True])

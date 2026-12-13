@@ -24,13 +24,32 @@ _COMPONENT = "moe.persistent"
 _FUSED_MOE_COMPONENT = "moe.decode"
 
 
-def _resolve_p8_state(p8_plan_handle: int, device: torch.device):
+_SHARED_PRE_POST_FIELDS = (
+    "num_experts",
+    "top_k",
+    "hidden",
+    "intermediate",
+    "oa",
+    "max_rows",
+    "world_size",
+    "inbox_max_rows",
+)
+
+
+def _resolve_p8_state(p8_plan_handle: int, device: torch.device, m_tokens: int):
     plan = plan_from_handle(p8_plan_handle)
     state = require_prepared(plan, _FUSED_MOE_COMPONENT, device)
+    if hasattr(state, "for_tokens"):
+        state = state.for_tokens(m_tokens)
     attachment = getattr(state, "attachment", None)
     if attachment is None:
         raise RuntimeError(
             "prepared_trellismx_ffn_out requires a prepared TrellisMX P8 fused_moe plan"
+        )
+    max_tokens = getattr(state, "max_tokens", None)
+    if max_tokens is not None and not 0 < m_tokens <= int(max_tokens):
+        raise ValueError(
+            f"input tokens {m_tokens} outside prepared P8 capacity 1..{int(max_tokens)}"
         )
     attachment.check_runtime()
     return state, attachment.runtime
@@ -67,6 +86,11 @@ def prepared_w4a8_ffn_out(
     """Execute a prepared ``w4a8_ffn`` or ``w4a8_layer(mode='ffn_only')`` plan."""
     plan = plan_from_handle(plan_handle)
     state = require_prepared(plan, _COMPONENT, y_norm.device)
+    if state.query.fuse_post_mhc:
+        raise ValueError(
+            "persistent_w4a8_ffn_out does not support fuse_post_mhc=True plans; "
+            "use moe.persistent.bind/run"
+        )
     if state.query.kind == "w4a8_ffn":
         state.run_direct(
             workspace=workspace,
@@ -202,13 +226,31 @@ def prepared_trellismx_ffn_out(
         raise ValueError(
             "pre_plan_handle must reference a prepared trellismx_pre_ffn(mode='ffn_only') plan"
         )
-    if post_state.query.kind != "trellismx_post_ffn":
+    if (
+        post_state.query.kind != "trellismx_post_ffn"
+        or post_state.query.mode != "ffn_only"
+    ):
         raise ValueError(
-            "post_plan_handle must reference a prepared trellismx_post_ffn plan"
+            "post_plan_handle must reference a prepared trellismx_post_ffn(mode='ffn_only') plan"
+        )
+    if post_state.query.fuse_post_mhc:
+        raise ValueError(
+            "persistent_trellismx_ffn_out does not support fuse_post_mhc=True plans; "
+            "use moe.persistent.bind/run"
+        )
+    mismatches = [
+        f"{field}: pre={getattr(pre_state.query, field)!r}, post={getattr(post_state.query, field)!r}"
+        for field in _SHARED_PRE_POST_FIELDS
+        if getattr(pre_state.query, field) != getattr(post_state.query, field)
+    ]
+    if mismatches:
+        raise ValueError(
+            "pre_plan_handle and post_plan_handle have incompatible persistent queries: "
+            + ", ".join(mismatches)
         )
 
-    p8_state, p8_rt = _resolve_p8_state(p8_plan_handle, y_norm.device)
     m_tokens = int(y_norm.shape[0])
+    p8_state, p8_rt = _resolve_p8_state(p8_plan_handle, y_norm.device, m_tokens)
     views = p8_rt.scratch_views(m_tokens, p8_scratch, config=p8_state.config)
     if not views["supports_prepacked_input"]:
         raise RuntimeError(

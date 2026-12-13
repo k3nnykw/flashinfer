@@ -102,7 +102,7 @@ META = OpMeta(
         repo="https://github.com/local-inference-lab/flashinfer",
         commit="7ce043256d7fa1db9db1f01ef3fab66441af798a",
         paths=(
-            "flashinfer/experimental/b12x/moe/persistent/",
+            "flashinfer/experimental/b12x/moe/persistent.py",
             "flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_persistent_ffn.py",
             "flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_persistent_layer.py",
             "flashinfer/experimental/b12x/moe/_shared/kernels/trellismx_persistent_layer.py",

@@ -44,6 +44,23 @@ _SUPPORTED_P8_INPUT_MODES = ("1plane", "rp2")
 _W4A8_SUPPORTED_EXPERTS_TOPK = ((384, 6), (128, 3))
 _DEFAULT_TWO_SHOT_W0_MIN = 16
 _DEFAULT_TWO_SHOT_W1_MIN = 129
+_MIN_PERSISTENT_GRID_CTAS = 120
+
+
+def min_grid_ctas(query: PersistentQuery) -> int:
+    """Return the minimum grid CTA count required by the persistent megakernel."""
+    if query.kind == "trellismx_post_ffn":
+        return 0
+    base_min = 160 if query.num_experts == 384 else 120
+    if query.kind == "trellismx_pre_ffn":
+        tg_size = 8 if query.max_rows == 8 else 16
+        max_tgs = (query.max_rows + tg_size - 1) // tg_size
+        gate_n_blocks = query.num_experts // 64
+        gate_kp = 20 if max_tgs == 1 else 10
+        gate_tasks_per_tg = gate_n_blocks * gate_kp
+        max_mix_tiles = (query.max_rows + 7) // 8 if query.mode == "full_tail" else 0
+        return max(base_min, gate_tasks_per_tg + max_mix_tiles, max_mix_tiles + 1)
+    return base_min
 
 
 def _default_oa(kind: str, intermediate: int) -> int:
@@ -186,11 +203,12 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
                 raise ValueError(
                     f"w4a8_ffn requires mode='ffn_only', got {query.mode!r}"
                 )
-            oa = (
-                _default_oa(query.kind, intermediate)
-                if query.oa is None
-                else _check_int("oa", query.oa)
-            )
+            if query.oa is not None:
+                oa_check = _check_int("oa", query.oa)
+                if oa_check not in _SUPPORTED_OA:
+                    raise ValueError(f"oa must be in {_SUPPORTED_OA}, got {oa_check}")
+            oa = _default_oa(query.kind, intermediate)
+            two_shot_w0_min = _DEFAULT_TWO_SHOT_W0_MIN
         else:
             mode = str(query.mode)
             if mode not in _SUPPORTED_MODES:
@@ -202,6 +220,7 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
             )
             if oa not in _SUPPORTED_OA:
                 raise ValueError(f"oa must be in {_SUPPORTED_OA}, got {oa}")
+        score_func = str(query.score_func)
         p8_input_mode = "1plane"
         fp16_route_output = False
         has_shared_out = True
@@ -229,6 +248,7 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
             raise ValueError(
                 f"score_func must be in {_SUPPORTED_SCORE_FUNCS}, got {query.score_func!r}"
             )
+        score_func = str(query.score_func)
         p8_input_mode = str(query.p8_input_mode)
         if p8_input_mode not in _SUPPORTED_P8_INPUT_MODES:
             raise ValueError(
@@ -240,6 +260,7 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
             raise ValueError("trellismx_pre_ffn does not accept fuse_post_mhc=True")
         fp16_route_output = False
         has_shared_out = True
+        two_shot_w1_min = _DEFAULT_TWO_SHOT_W1_MIN
     else:  # trellismx_post_ffn
         if num_experts <= 0 or top_k <= 0:
             raise ValueError(
@@ -260,9 +281,16 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
         )
         if oa not in _SUPPORTED_OA:
             raise ValueError(f"oa must be in {_SUPPORTED_OA}, got {oa}")
+        if query.score_func not in _SUPPORTED_SCORE_FUNCS:
+            raise ValueError(
+                f"score_func must be in {_SUPPORTED_SCORE_FUNCS}, got {query.score_func!r}"
+            )
         if csf_inline:
             raise ValueError("trellismx_post_ffn does not accept csf_inline=True")
+        score_func = "sqrtsoftplus"
         p8_input_mode = "1plane"
+        two_shot_w0_min = _DEFAULT_TWO_SHOT_W0_MIN
+        two_shot_w1_min = _DEFAULT_TWO_SHOT_W1_MIN
 
     return replace(
         query,
@@ -274,7 +302,7 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
         mode=mode,
         oa=oa,
         use_pdl=use_pdl,
-        score_func=str(query.score_func),
+        score_func=score_func,
         csf_inline=csf_inline,
         world_size=world_size,
         fuse_post_mhc=fuse_post_mhc,
@@ -288,9 +316,19 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
 
 
 def validate_query(
-    query: PersistentQuery, _device: DeviceIdentity | None = None
+    query: PersistentQuery, device: DeviceIdentity | None = None
 ) -> None:
-    normalize_query(query)
+    normalized = normalize_query(query)
+    if device is not None:
+        if device.sm_count <= 0:
+            raise ValueError(f"device sm_count must be positive, got {device.sm_count}")
+        required = min_grid_ctas(normalized)
+        if device.sm_count * 2 < required:
+            raise ValueError(
+                f"device sm_count={device.sm_count} cannot satisfy minimum grid "
+                f"{required} CTAs (max {device.sm_count * 2} at ctas_per_sm=2) "
+                f"for kind={normalized.kind!r}, num_experts={normalized.num_experts}"
+            )
 
 
 def validate_config(
@@ -298,22 +336,24 @@ def validate_config(
     config: PersistentConfig,
     device: DeviceIdentity | None = None,
 ) -> None:
-    normalize_query(query)
+    normalized = normalize_query(query)
     if not isinstance(config, PersistentConfig):
         raise TypeError("config must be PersistentConfig")
     if config.backend != "cutedsl":
         raise ValueError(f"unsupported persistent MoE backend {config.backend!r}")
     if config.ctas_per_sm not in (1, 2):
         raise ValueError(f"ctas_per_sm must be 1 or 2, got {config.ctas_per_sm}")
-    if (
-        device is not None
-        and query.kind == "trellismx_pre_ffn"
-        and device.sm_count * config.ctas_per_sm < (10 if query.max_rows == 8 else 18)
-    ):
-        raise ValueError(
-            "device SM count and ctas_per_sm yield fewer CTAs than "
-            "TrellisMXPreFFNMegakernel requires"
-        )
+    if device is not None:
+        if device.sm_count <= 0:
+            raise ValueError(f"device sm_count must be positive, got {device.sm_count}")
+        required = min_grid_ctas(normalized)
+        grid_ctas = device.sm_count * config.ctas_per_sm
+        if grid_ctas < required:
+            raise ValueError(
+                f"grid_ctas={grid_ctas} (sm_count={device.sm_count} * "
+                f"ctas_per_sm={config.ctas_per_sm}) must be >= {required} "
+                f"for kind={normalized.kind!r}, num_experts={normalized.num_experts}"
+            )
 
 
 def default_config(
@@ -329,9 +369,12 @@ def _encode_query(query: PersistentQuery) -> dict[str, object]:
 
 
 def _tuning_parameters(
-    query: PersistentQuery, _device: DeviceIdentity | None
+    query: PersistentQuery, device: DeviceIdentity | None
 ) -> dict[str, tuple[object, ...]]:
-    if query.kind == "w4a8_ffn":
+    normalized = normalize_query(query)
+    if normalized.kind == "w4a8_ffn":
+        if device is not None and device.sm_count < min_grid_ctas(normalized):
+            return {"ctas_per_sm": (2,)}
         return {"ctas_per_sm": (1, 2)}
     return {"ctas_per_sm": (2,)}
 
@@ -362,6 +405,7 @@ __all__ = [
     "PersistentQuery",
     "TUNING",
     "default_config",
+    "min_grid_ctas",
     "normalize_query",
     "validate_config",
     "validate_query",
