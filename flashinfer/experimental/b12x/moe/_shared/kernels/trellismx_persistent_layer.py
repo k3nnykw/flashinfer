@@ -540,6 +540,27 @@ def _build_valid_token_mask(
     cute.arch.sync_threads()
 
 
+@cute.jit
+def _claim_guarded_cursor(
+    tid: Int32,
+    cursor_addr: Int64,
+    total: Int32,
+    smem_task0: Int32,
+    *,
+    pre_sync: cutlass.Constexpr = True,
+) -> Int32:
+    """Relaxed-guarded dynamic cursor claim broadcast through ``smem_task0``."""
+    if cutlass.const_expr(pre_sync):
+        cute.arch.sync_threads()
+    if tid == Int32(0):
+        task_idx = total
+        if ld_relaxed_gpu_u32(cursor_addr) < total.to(Uint32):
+            task_idx = atom_add_acq_rel_gpu_i32(cursor_addr, Int32(1))
+        st_shared_i32(smem_task0, task_idx)
+    cute.arch.sync_threads()
+    return ld_shared_i32(smem_task0)
+
+
 # =============================================================================
 # Pre-FFN Device Stages: P8 Input Prep, Direct Top-K Writer, FFN-Only Phase 0/Gate
 # =============================================================================
@@ -2390,6 +2411,9 @@ class TrellisMXPreFFNMegakernel:
         smem_mlive = smem_base + Int32(self._smem_mlive_off)
         smem_tok_valid = smem_base + Int32(self._smem_tok_valid_off)
 
+        # Hoist only immutable peer_ptrs setup ahead of griddepcontrol_wait();
+        # pre_epoch_addr is intentionally valid only on tid == 0 (the sole
+        # consumer in _build_valid_token_mask).
         pre_epoch_addr = ws_base + Int64(self._ws_off_epoch)
         if cutlass.const_expr(self.world_size > 1 and self.full_tail):
             if tid == Int32(0):
@@ -3075,17 +3099,13 @@ class TrellisMXPreFFNMegakernel:
             sh_gu_sfa_base = get_ptr_as_int64(sh_gu_scale_mma, Int64(0))
             sh_active = Int32(1)
             while sh_active != Int32(0):
-                if tid_f == Int32(0):
-                    t_sh = total_sh_gu
-                    if ld_relaxed_gpu_u32(
-                        ws_base + Int64(self._ws_off_sh_gu_cursor)
-                    ) < total_sh_gu.to(Uint32):
-                        t_sh = atom_add_acq_rel_gpu_i32(
-                            ws_base + Int64(self._ws_off_sh_gu_cursor), Int32(1)
-                        )
-                    st_shared_i32(smem_task0, t_sh)
-                cute.arch.sync_threads()
-                sh_t = ld_shared_i32(smem_task0)
+                sh_t = _claim_guarded_cursor(
+                    tid_f,
+                    ws_base + Int64(self._ws_off_sh_gu_cursor),
+                    total_sh_gu,
+                    smem_task0,
+                    pre_sync=False,
+                )
                 if sh_t >= total_sh_gu:
                     sh_active = Int32(0)
                 else:
@@ -3125,19 +3145,15 @@ class TrellisMXPreFFNMegakernel:
         # the global atomic and the sh_gu_ready spin-wait.
         shared_out_base = get_ptr_as_int64(shared_out, Int64(0))
         total_sh_dn = live_tgs_f * Int32(PUSH_V2_CHUNKS)
+        max_sh_dn = self.max_tgs * PUSH_V2_CHUNKS
         if total_sh_dn > Int32(0):
-            cute.arch.sync_threads()
-            if tid_f == Int32(0):
-                t_sd = total_sh_dn
-                if ld_relaxed_gpu_u32(
-                    ws_base + Int64(self._ws_off_sh_dn_cursor)
-                ) < total_sh_dn.to(Uint32):
-                    t_sd = atom_add_acq_rel_gpu_i32(
-                        ws_base + Int64(self._ws_off_sh_dn_cursor), Int32(1)
-                    )
-                st_shared_i32(smem_task0, t_sd)
-            cute.arch.sync_threads()
-            sd_t = ld_shared_i32(smem_task0)
+            sd_t = _claim_guarded_cursor(
+                tid_f,
+                ws_base + Int64(self._ws_off_sh_dn_cursor),
+                total_sh_dn,
+                smem_task0,
+                pre_sync=True,
+            )
             if sd_t < total_sh_dn:
                 if tid_f == Int32(0):
                     spin_wait_ge_u32(
@@ -3174,22 +3190,18 @@ class TrellisMXPreFFNMegakernel:
                         sh_dn_sfa_base,
                         shared_out_base,
                     )
-                    if total_sh_dn <= Int32(self.grid_ctas):
+                    if cutlass.const_expr(max_sh_dn <= self.grid_ctas):
+                        sd_t = total_sh_dn
+                    elif total_sh_dn <= Int32(self.grid_ctas):
                         sd_t = total_sh_dn
                     else:
-                        cute.arch.sync_threads()
-                        if tid_f == Int32(0):
-                            t_sd = total_sh_dn
-                            if ld_relaxed_gpu_u32(
-                                ws_base + Int64(self._ws_off_sh_dn_cursor)
-                            ) < total_sh_dn.to(Uint32):
-                                t_sd = atom_add_acq_rel_gpu_i32(
-                                    ws_base + Int64(self._ws_off_sh_dn_cursor),
-                                    Int32(1),
-                                )
-                            st_shared_i32(smem_task0, t_sd)
-                        cute.arch.sync_threads()
-                        sd_t = ld_shared_i32(smem_task0)
+                        sd_t = _claim_guarded_cursor(
+                            tid_f,
+                            ws_base + Int64(self._ws_off_sh_dn_cursor),
+                            total_sh_dn,
+                            smem_task0,
+                            pre_sync=True,
+                        )
 
         # Zero padded tail rows [m_live .. m_tokens) in shared_out
         if m_live_f < m_tokens:
@@ -3664,8 +3676,10 @@ class TrellisMXPostFFNMegakernel:
         smem_mlive = smem_base + Int32(self._smem_mlive_off)
         smem_tok_valid = smem_base + Int32(self._smem_tok_valid_off)
 
-        # Hoist only immutable peer_ptrs setup ahead of griddepcontrol_wait().
-        # Mutable reads (epoch, num_valid_tokens, positions) remain after PDL wait.
+        # Hoist only immutable peer_ptrs setup ahead of griddepcontrol_wait();
+        # post_epoch_addr is intentionally valid only on tid == 0 (the sole
+        # consumer in _build_valid_token_mask). Mutable reads (epoch,
+        # num_valid_tokens, positions) remain after PDL wait.
         post_epoch_addr = ctrl_base + Int64(_POST_CTRL_EPOCH * 4)
         if cutlass.const_expr(self.world_size > 1):
             if tid == Int32(0):
@@ -3892,17 +3906,13 @@ class TrellisMXPostFFNMegakernel:
 
             xf_active = Int32(1)
             while xf_active != Int32(0):
-                if tid == Int32(0):
-                    t_xf = Int32(PUSH_V2_CHUNKS)
-                    if ld_relaxed_gpu_u32(
-                        ctrl_base + Int64(_POST_CTRL_XF_CURSOR * 4)
-                    ) < Uint32(PUSH_V2_CHUNKS):
-                        t_xf = atom_add_acq_rel_gpu_i32(
-                            ctrl_base + Int64(_POST_CTRL_XF_CURSOR * 4), Int32(1)
-                        )
-                    st_shared_i32(smem_task0, t_xf)
-                cute.arch.sync_threads()
-                chunk_k = ld_shared_i32(smem_task0)
+                chunk_k = _claim_guarded_cursor(
+                    tid,
+                    ctrl_base + Int64(_POST_CTRL_XF_CURSOR * 4),
+                    Int32(PUSH_V2_CHUNKS),
+                    smem_task0,
+                    pre_sync=False,
+                )
                 if chunk_k >= Int32(PUSH_V2_CHUNKS):
                     xf_active = Int32(0)
                 else:
@@ -3973,7 +3983,7 @@ class TrellisMXPostFFNMegakernel:
                             atom_add_acq_rel_gpu_i32(
                                 ctrl_base + Int64(_POST_CTRL_XF_ALL_DONE * 4), Int32(1)
                             )
-                    if Int32(PUSH_V2_CHUNKS) <= Int32(self.grid_ctas):
+                    if cutlass.const_expr(PUSH_V2_CHUNKS <= self.grid_ctas):
                         xf_active = Int32(0)
             expected_xf_done = Int32(PUSH_V2_CHUNKS)
 
@@ -3989,8 +3999,15 @@ class TrellisMXPostFFNMegakernel:
                 else ((m_tokens + Int32(15)) >> Int32(4))
             )
             total_pn = Int32(PUSH_V2_CHUNKS) * pn_tiles
+            max_pn = PUSH_V2_CHUNKS * ((self.max_rows + 15) // 16)
             tid_pn = read_tid_x_barrier()
-            pn_idx = self._claim_pn_task(tid_pn, ctrl_base, smem_task0, total_pn)
+            pn_idx = _claim_guarded_cursor(
+                tid_pn,
+                ctrl_base + Int64(_POST_CTRL_PN_CURSOR * 4),
+                total_pn,
+                smem_task0,
+                pre_sync=True,
+            )
             if pn_idx < total_pn:
                 if tid_pn == Int32(0):
                     spin_wait_ge_u32(
@@ -4023,11 +4040,17 @@ class TrellisMXPostFFNMegakernel:
                         pm_emit_mxfp8,
                         pm_mma_tile_m_stride,
                     )
-                    if total_pn <= Int32(self.grid_ctas):
+                    if cutlass.const_expr(max_pn <= self.grid_ctas):
+                        pn_idx = total_pn
+                    elif total_pn <= Int32(self.grid_ctas):
                         pn_idx = total_pn
                     else:
-                        pn_idx = self._claim_pn_task(
-                            tid_pn, ctrl_base, smem_task0, total_pn
+                        pn_idx = _claim_guarded_cursor(
+                            tid_pn,
+                            ctrl_base + Int64(_POST_CTRL_PN_CURSOR * 4),
+                            total_pn,
+                            smem_task0,
+                            pre_sync=True,
                         )
 
         # =====================================================================
@@ -4074,27 +4097,6 @@ class TrellisMXPostFFNMegakernel:
                     )
                 else:
                     st_release_gpu_u32(ctrl_base + Int64(_POST_CTRL_EPOCH * 4), next_ep)
-
-    @cute.jit
-    def _claim_pn_task(
-        self,
-        tid_pn: Int32,
-        ctrl_base: Int64,
-        smem_task0: Int32,
-        total_pn: Int32,
-    ) -> Int32:
-        cute.arch.sync_threads()
-        if tid_pn == Int32(0):
-            pn_next = total_pn
-            if ld_relaxed_gpu_u32(
-                ctrl_base + Int64(_POST_CTRL_PN_CURSOR * 4)
-            ) < total_pn.to(Uint32):
-                pn_next = atom_add_acq_rel_gpu_i32(
-                    ctrl_base + Int64(_POST_CTRL_PN_CURSOR * 4), Int32(1)
-                )
-            st_shared_i32(smem_task0, pn_next)
-        cute.arch.sync_threads()
-        return ld_shared_i32(smem_task0)
 
 
 # =============================================================================
